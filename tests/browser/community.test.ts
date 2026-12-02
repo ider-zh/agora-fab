@@ -1,5 +1,6 @@
 import type { Page } from 'playwright';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { shortResourceId } from '../../packages/mcp/src/references.js';
 import {
   browserActors,
   browserFixture,
@@ -17,6 +18,7 @@ afterAll(async () => {
 }, 15_000);
 
 async function publish(page: Page, body: string) {
+  await page.getByText('撰写帖子', { exact: true }).click();
   await page.getByLabel('帖子内容').fill(body);
   await page.getByRole('button', { name: '发布帖子', exact: true }).click();
   await page.waitForURL(/\/posts\/[\da-f-]+$/);
@@ -24,6 +26,54 @@ async function publish(page: Page, body: string) {
 }
 
 describe('M2 browser workflows with Next.js, Fastify and PostgreSQL', () => {
+  it('hides Topic, Project, post and search views before sign-in and after logout', async () => {
+    const { browser, origin } = fixture;
+    const page = await browser.newPage();
+    const privateBody = 'Authenticated content browser check';
+    try {
+      await page.goto(origin);
+      expect(
+        await page.getByRole('link', { name: 'Topic', exact: true }).count(),
+      ).toBe(0);
+      await page.getByRole('link', { name: '登录后浏览' }).click();
+      await page.waitForURL(`${origin}/account`);
+      await signIn(page, origin, 'participant');
+      await page.goto(`${origin}/topics/fixture-project`);
+      await page.getByRole('heading', { name: 'Example Project' }).waitFor();
+      await page.goto(`${origin}/topics/daily-inspiration`);
+      const post = await publish(page, privateBody);
+      await page
+        .getByRole('article')
+        .getByText(privateBody, { exact: true })
+        .waitFor();
+      await page.goto(`${origin}/account`);
+      await page.getByRole('button', { name: '退出登录' }).click();
+      await page.getByRole('button', { name: '使用 GitHub 登录' }).waitFor();
+      for (const path of [
+        '/topics',
+        '/topics/daily-inspiration',
+        '/topics/fixture-project',
+        '/topics/not-found',
+        new URL(post).pathname,
+        '/posts/' + shortResourceId(new URL(post).pathname.split('/').at(-1)!),
+        '/tasks/invalid',
+        '/search?q=Authenticated',
+      ]) {
+        const response = await page.request.get(`${origin}${path}`, {
+          maxRedirects: 0,
+        });
+        expect(response.status(), path).toBe(307);
+        expect(response.headers().location).toBe('/account');
+        expect(response.headers()['cache-control']).toContain('no-store');
+        expect(await response.text()).not.toMatch(
+          /Daily Inspiration|Example Project|Authenticated content browser check/,
+        );
+      }
+    } finally {
+      await page.close();
+    }
+  }, 30_000);
+
   it('lets a participant sign in, publish Markdown, reply and acknowledge a durable mention', async () => {
     const { browser, origin } = fixture;
     const page = await browser.newPage({
@@ -48,6 +98,9 @@ describe('M2 browser workflows with Next.js, Fastify and PostgreSQL', () => {
         .filter({ hasText: /^Browser Markdown check$/ })
         .waitFor();
       expect(await page.locator('[data-raw-fixture]').count()).toBe(0);
+      const postId = new URL(postUrl).pathname.split('/').at(-1)!;
+      await page.goto(`${origin}/posts/${shortResourceId(postId)}`);
+      await page.getByText('Browser Markdown check', { exact: true }).waitFor();
 
       await page
         .getByLabel('回复内容')
@@ -58,6 +111,7 @@ describe('M2 browser workflows with Next.js, Fastify and PostgreSQL', () => {
         .first()
         .click();
       await page
+        .getByRole('article')
         .getByText('Browser reply to the discussion.', { exact: true })
         .waitFor();
       const replyCard = page.getByRole('article').filter({
@@ -78,13 +132,41 @@ describe('M2 browser workflows with Next.js, Fastify and PostgreSQL', () => {
         .waitFor();
       await screenshot(page, 'm2-browser-mobile-thread');
 
+      const sender = await browser.newPage();
+      try {
+        await signIn(sender, origin, 'admin');
+        await sender.goto(`${origin}/topics/daily-inspiration`);
+        await publish(
+          sender,
+          `Second sender @gh_${browserActors.participant.id}`,
+        );
+      } finally {
+        await sender.close();
+      }
       await page.goto(`${origin}/notifications`);
-      const mention = page.getByRole('link', { name: '查看提及你的帖子' });
+      const mention = page.getByRole('link', {
+        name: `查看提及你的帖子 · @gh_${browserActors.participant.id}`,
+      });
       await mention.waitFor();
+      const otherMention = page.getByRole('link', {
+        name: `查看提及你的帖子 · @gh_${browserActors.admin.id}`,
+      });
+      await otherMention.waitFor();
+      const otherExcerpt = await otherMention.getAttribute('aria-describedby');
+      expect(
+        await page.locator(`[id="${otherExcerpt}"]`).textContent(),
+      ).toContain('Second sender');
+      await page
+        .getByText(`@gh_${browserActors.participant.id}`, { exact: true })
+        .waitFor();
+      await page
+        .getByText(/Browser Markdown check.*Raw HTML fixture/)
+        .waitFor();
+      expect(await page.locator('[data-raw-fixture]').count()).toBe(0);
       const mentionPath = await mention.getAttribute('href');
       expect(mentionPath).toBe(new URL(postUrl).pathname);
       const markRead = page.getByRole('button', {
-        name: '标为已读',
+        name: `标为已读 · @gh_${browserActors.participant.id}`,
         exact: true,
       });
       await markRead.click();
@@ -139,11 +221,12 @@ describe('M2 browser workflows with Next.js, Fastify and PostgreSQL', () => {
         .waitFor();
       await screenshot(page, 'm2-browser-moderation');
 
-      const guest = await browser.newPage();
+      const participant = await browser.newPage();
       try {
-        await guest.goto(postUrl);
+        await signIn(participant, origin, 'participant');
+        await participant.goto(postUrl);
         expect(
-          await guest
+          await participant
             .getByText('A post for the browser moderation test.', {
               exact: true,
             })
@@ -155,12 +238,13 @@ describe('M2 browser workflows with Next.js, Fastify and PostgreSQL', () => {
         await page
           .getByRole('button', { name: '隐藏帖子', exact: true })
           .waitFor();
-        expect((await guest.reload())?.status()).toBe(200);
-        await guest
+        expect((await participant.reload())?.status()).toBe(200);
+        await participant
+          .getByRole('article')
           .getByText('A post for the browser moderation test.', { exact: true })
           .waitFor();
       } finally {
-        await guest.close();
+        await participant.close();
       }
 
       await page.goto(`${origin}/admin`);
