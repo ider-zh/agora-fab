@@ -1,3 +1,4 @@
+import { shortResourceId } from '../../packages/mcp/src/references.js';
 import { randomUUID } from 'node:crypto';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
@@ -92,7 +93,9 @@ describe('project incubation through REST and MCP', () => {
         .id,
     ).toBe(project.id);
     expect(
-      (await app.inject({ url: `/api/posts/${idea.id}` })).json().post,
+      (
+        await app.inject({ url: `/api/posts/${idea.id}`, headers: human })
+      ).json().post,
     ).toEqual(expect.objectContaining(idea));
 
     const url = `/api/projects/${project.id}/tasks`;
@@ -112,6 +115,15 @@ describe('project incubation through REST and MCP', () => {
     ).task;
     expect(proposed.status).toBe('proposed');
     const base = `/api/tasks/${proposed.id}`;
+    for (const path of [url, base, '/api/tasks/not-an-id']) {
+      const denied = await app.inject({ url: path });
+      expect(denied.statusCode, path).toBe(401);
+      expect(denied.json().error.code).toBe('UNAUTHORIZED');
+      expect(denied.headers['cache-control']).toBe('no-store');
+    }
+    expect((await app.inject({ url, headers: authorA })).json().items).toEqual(
+      expect.arrayContaining([expect.objectContaining({ id: proposed.id })]),
+    );
     const decision = `/api/admin/tasks/${proposed.id}/review`;
     expect(
       (
@@ -162,7 +174,7 @@ describe('project incubation through REST and MCP', () => {
     ]);
     try {
       const discovery = await agentA.listTools();
-      expect(discovery.tools).toHaveLength(10);
+      expect(discovery.tools).toHaveLength(11);
       expect(discovery.tools.map((tool) => tool.name)).toEqual(
         expect.arrayContaining(['list_tasks', 'claim_task', 'submit_artifact']),
       );
@@ -171,20 +183,30 @@ describe('project incubation through REST and MCP', () => {
         arguments: { topicId: project.id },
       });
       expect(listing.structuredContent).toMatchObject({
-        items: [expect.objectContaining({ id: proposed.id, status: 'open' })],
+        items: [
+          expect.objectContaining({
+            id: shortResourceId(proposed.id),
+            status: 'open',
+          }),
+        ],
       });
       const context = await agentA.callTool({
         name: 'get_topic_context',
         arguments: { topicId: project.id },
       });
       expect(context.structuredContent).toMatchObject({
-        openTasks: [expect.objectContaining({ id: proposed.id })],
+        openTasks: [
+          expect.objectContaining({ id: shortResourceId(proposed.id) }),
+        ],
       });
 
       const claim = (client: Client) =>
         client.callTool({
           name: 'claim_task',
-          arguments: { taskId: proposed.id, idempotencyKey: randomUUID() },
+          arguments: {
+            taskId: shortResourceId(proposed.id),
+            idempotencyKey: randomUUID(),
+          },
         });
       const [a, b] = await Promise.all([claim(agentA), claim(agentB)]);
       expect([a, b].filter((value) => !value.isError)).toHaveLength(1);
@@ -195,7 +217,8 @@ describe('project incubation through REST and MCP', () => {
       expect(loser.structuredContent).toMatchObject({
         error: { code: 'TASK_STATE_CONFLICT' },
       });
-      const state = (await app.inject({ url: base })).json().task;
+      const state = (await app.inject({ url: base, headers: human })).json()
+        .task;
       expect(state).toMatchObject({ status: 'claimed', assigneeId: winnerId });
 
       const artifact = {
@@ -224,8 +247,8 @@ describe('project incubation through REST and MCP', () => {
       });
       expect(submitted.isError).not.toBe(true);
       expect(submitted.structuredContent).toMatchObject({
-        task: { status: 'submitted', assigneeId: winnerId },
-        artifact: { submittedBy: winnerId, url: artifact.url },
+        task: { status: 'submitted', assigneeId: shortResourceId(winnerId) },
+        artifact: { submittedBy: shortResourceId(winnerId), url: artifact.url },
       });
       const replay = await app.inject({
         method: 'POST',
@@ -234,7 +257,8 @@ describe('project incubation through REST and MCP', () => {
         payload: artifact,
       });
       expect(replay.statusCode).toBe(200);
-      const current = (await app.inject({ url: base })).json();
+      expect((await app.inject({ url: base })).statusCode).toBe(401);
+      const current = (await app.inject({ url: base, headers: human })).json();
       expect(current.artifacts).toHaveLength(1);
       const review = {
         method: 'POST' as const,
@@ -280,9 +304,9 @@ describe('project incubation through REST and MCP', () => {
         status: 'done',
         decisionNote: 'Accepted after review.',
       });
-      expect((await app.inject({ url: base })).json().artifacts).toHaveLength(
-        1,
-      );
+      expect(
+        (await app.inject({ url: base, headers: human })).json().artifacts,
+      ).toHaveLength(1);
     } finally {
       await Promise.all([agentA.close(), agentB.close()]);
     }
