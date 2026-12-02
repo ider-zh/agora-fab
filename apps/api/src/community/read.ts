@@ -188,13 +188,60 @@ export function createCommunityReader(database: Database) {
     return { post, replies: items, nextCursor };
   }
 
+  async function listReplyActivity(
+    auth: AuthContext | null,
+    topicId: string,
+    postIds: readonly string[],
+  ) {
+    requirePrincipal(auth);
+    if (!postIds.length) return [];
+    const roots = sql`array[${sql.join(
+      postIds.map((id) => sql`${id}::uuid`),
+      sql`, `,
+    )}]`;
+    const result = await db.execute<{
+      postId: string;
+      replyCount: number;
+      lastReplyAt: string;
+    }>(sql`
+      select activity.post_id as "postId", count(*)::int as "replyCount",
+        ${cursorTimestamp(sql`max(${posts.createdAt})`)} as "lastReplyAt"
+      from ${posts}
+      inner join ${topics} on ${topics.id} = ${posts.topicId}
+      cross join lateral unnest(${posts.ancestorIds}) as activity(post_id)
+      where ${posts.topicId} = ${topicId}::uuid
+        and ${activeTopic}
+        and ${posts.ancestorIds} && ${roots}
+        and activity.post_id = any(${roots})
+        and ${publicPostVisibility()}
+      group by activity.post_id
+    `);
+    return result.rows;
+  }
+
   async function search(
     auth: AuthContext | null,
-    { q, ...options }: ListPageOptions & { q: string },
+    {
+      q,
+      topic,
+      thread,
+      ...options
+    }: ListPageOptions & { q: string; topic?: string; thread?: string },
   ) {
     requirePrincipal(auth);
     const query = requiredText(q, 120);
-    const scope = `search:${query}`;
+    if (topic !== undefined && thread !== undefined) invalidInput();
+    const topicId =
+      topic === undefined ? undefined : (await getTopic(auth, topic)).id;
+    const threadId =
+      thread === undefined
+        ? undefined
+        : uuid(expandResourceId(requiredText(thread, 36)));
+    const scope = topicId
+      ? `topic-search:${topicId}:${query}`
+      : threadId
+        ? `thread-search:${threadId}:${query}`
+        : `search:${query}`;
     const { limit, position } = readCursor(options, scope);
     const fullTextMatch = sql`to_tsvector('simple', ${posts.bodyMd}) @@ plainto_tsquery('simple', ${query})`;
     const match = cjkPattern.test(query)
@@ -209,6 +256,13 @@ export function createCommunityReader(database: Database) {
           activeTopic,
           publicPostVisibility(),
           match,
+          topicId ? eq(posts.topicId, topicId) : undefined,
+          threadId
+            ? or(
+                eq(posts.id, threadId),
+                sql`${posts.ancestorIds} @> ARRAY[${threadId}::uuid]`,
+              )
+            : undefined,
           cursorBoundary(position, posts.createdAt, posts.id, 'desc'),
         ),
       )
@@ -267,6 +321,7 @@ export function createCommunityReader(database: Database) {
     getTopic,
     listPosts,
     getPost,
+    listReplyActivity,
     search,
     listPinned,
     getModeratedPost,
