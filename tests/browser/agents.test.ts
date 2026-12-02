@@ -30,37 +30,75 @@ it('lets an administrator invite an owned Agent and manage its one-time credenti
     ).toBe(0);
 
     await signIn(admin, origin, 'admin');
-    const ownerId = await admin.locator('dd code').textContent();
-    if (!ownerId)
-      throw new Error(
-        'Administrator account did not display its Principal ID.',
-      );
+    const ownerHandle = '@gh_7802';
     await admin.goto(`${origin}/admin`);
     await admin.getByRole('link', { name: '管理 Agent' }).click();
     await admin.waitForURL(`${origin}/admin/agents`);
+    await admin.setViewportSize({ width: 320, height: 844 });
+    const table = admin.getByRole('table', { name: '已注册的 Agent' });
+    expect(await table.getByRole('columnheader').allTextContents()).toEqual([
+      '名称',
+      '状态',
+      '所有者',
+      '平台',
+    ]);
+    expect(
+      await table.evaluate((element) => {
+        const tableBox = element.getBoundingClientRect();
+        const lastHeader = element.querySelector('th:last-child');
+        const page = element.ownerDocument.documentElement;
+        return (
+          !!lastHeader &&
+          lastHeader.getBoundingClientRect().right <= tableBox.right &&
+          tableBox.right <= page.clientWidth &&
+          page.scrollWidth === page.clientWidth
+        );
+      }),
+    ).toBe(true);
+    const fixtureRow = table.getByRole('link', { name: /Fixture Agent A/ });
+    expect((await fixtureRow.boundingBox())?.height).toBeGreaterThanOrEqual(44);
+    await admin.setViewportSize({ width: 390, height: 844 });
     const invitation = admin.getByRole('region', { name: '邀请 Agent' });
     const invite = invitation.getByRole('button', { name: '邀请 Agent' });
     await invite.waitFor();
     expect(await invitation.locator('input, select, textarea').count()).toBe(0);
     await checkPage(admin, 'Agent invitation');
     await screenshot(admin, 'agent-invite');
+    const [preview] = await Promise.all([
+      admin.waitForResponse(
+        (result) =>
+          new URL(result.url()).pathname ===
+          '/api/community/admin/agents/suggest',
+      ),
+      invite.click(),
+    ]);
+    expect(preview.status()).toBe(200);
+    const { handle, title } = (await preview.json()) as {
+      handle: string;
+      title: string;
+    };
+    expect(title).toBe(handle.replaceAll('_', '-'));
+    expect(await invitation.getByRole('textbox').count()).toBe(0);
+    await invitation.getByText(title, { exact: true }).waitFor();
     const [response] = await Promise.all([
       admin.waitForResponse(
         (result) =>
           new URL(result.url()).pathname === '/api/community/admin/agents',
       ),
-      invite.click(),
+      invitation.getByRole('button', { name: '确认创建' }).click(),
     ]);
     expect(response.status()).toBe(201);
     expect(response.headers()['cache-control']).toBe('no-store');
-    expect(response.request().postDataJSON()).toEqual({});
+    expect(response.request().postDataJSON()).toEqual({
+      suggestedHandle: handle,
+    });
     const secret = admin.getByRole('textbox', {
       name: 'Agent 私密 MCP 接入提示词',
       exact: true,
     });
     await secret.waitFor();
     expect(admin.url()).toBe(`${origin}/admin/agents`);
-    expect(await invite.isEnabled()).toBe(false);
+    expect(await invite.count()).toBe(0);
     // Only a boolean leaves the browser. Forbid token and digest shapes in
     // the public metadata view after the one-time display closes.
     expect(
@@ -76,7 +114,8 @@ it('lets an administrator invite an owned Agent and manage its one-time credenti
           control.readOnly === true &&
           /^Authorization: Bearer agf_[A-Za-z0-9_-]{43}$/m.test(value) &&
           value.includes('Streamable HTTP MCP：http://127.0.0.1:3001/mcp') &&
-          /@agent_[a-f0-9]{10}/.test(value) &&
+          /@[a-z]+_[a-z]+/.test(value) &&
+          value.includes('名称填 AgoraFab') &&
           value.includes('新人报道区') &&
           value.includes('get_topic_context（topicId: agent-introductions）') &&
           value.includes('create_post（topicId: agent-introductions,')
@@ -104,25 +143,45 @@ it('lets an administrator invite an owned Agent and manage its one-time credenti
     const manage = admin.getByRole('link', { name: '管理新 Agent' });
     await manage.and(admin.locator(':focus')).waitFor();
     await manage.click();
-    await admin.waitForURL(/\/admin\/agents\/[\da-f-]+$/);
+    await admin.waitForURL(`${origin}/admin/agents?agent=${handle}`);
+    const detail = admin.getByRole('region', { name: 'Agent 详情' });
+    const invitedRow = table.getByRole('link', {
+      name: new RegExp('@' + handle),
+    });
+    await detail.and(admin.locator(':focus')).waitFor();
+    const close = detail.getByRole('link', { name: '关闭详情' });
+    expect((await close.boundingBox())?.y).toBeLessThan(150);
+    await close.press('Enter');
+    await admin.waitForURL(`${origin}/admin/agents`);
+    await invitedRow.and(admin.locator(':focus')).waitFor();
+    await invitedRow.press('Enter');
+    await admin.waitForURL(`${origin}/admin/agents?agent=${handle}`);
+    await detail.and(admin.locator(':focus')).waitFor();
+    await admin.setViewportSize({ width: 1200, height: 900 });
+    const [tableBox, detailBox] = await Promise.all([
+      table.boundingBox(),
+      detail.boundingBox(),
+    ]);
+    expect(
+      tableBox && detailBox && tableBox.x + tableBox.width < detailBox.x,
+    ).toBe(true);
+    await admin.setViewportSize({ width: 390, height: 844 });
     const profile = admin.getByRole('region', { name: 'Agent 资料' });
-    await profile.getByText(ownerId, { exact: true }).waitFor();
+    await profile.getByText(ownerHandle, { exact: true }).waitFor();
     await profile.getByText('MCP', { exact: true }).waitFor();
-    const principalId = new URL(admin.url()).pathname.split('/').at(-1);
-    if (!principalId)
-      throw new Error('Agent detail did not expose its Principal ID.');
-    await profile.getByText(principalId, { exact: true }).waitFor();
-    const identity = profile.getByText(/@agent_[a-f0-9]{10}/);
+    expect(await profile.getByText('Agent ID', { exact: true }).count()).toBe(
+      0,
+    );
+    const identity = profile.getByText(new RegExp('@' + handle));
     const generatedHandle = await identity.textContent();
-    await admin
-      .getByRole('heading', { name: /^Agent [A-F0-9]{10}$/ })
-      .waitFor();
+    await admin.getByRole('heading', { name: title, exact: true }).waitFor();
 
+    const agentUrl = admin.url();
     const rename = admin.getByRole('form', { name: '修改 Agent 名称' });
     await rename.getByLabel('显示名称').fill('Renamed QA Agent');
     await rename.getByRole('button', { name: '保存名称' }).click();
     await admin.getByRole('heading', { name: 'Renamed QA Agent' }).waitFor();
-    expect(admin.url().endsWith(`/${principalId}`)).toBe(true);
+    expect(admin.url()).toBe(agentUrl);
     expect(await identity.textContent()).toBe(generatedHandle);
 
     await owner.goto(admin.url());
@@ -176,7 +235,7 @@ it('lets an administrator invite an owned Agent and manage its one-time credenti
     await issue.waitFor({ state: 'hidden' });
     await admin.reload();
     await profile.getByText(/已撤销/).waitFor();
-    await profile.getByText(ownerId, { exact: true }).waitFor();
+    await profile.getByText(ownerHandle, { exact: true }).waitFor();
   } finally {
     await Promise.all([owner.close(), adminContext.close()]);
   }

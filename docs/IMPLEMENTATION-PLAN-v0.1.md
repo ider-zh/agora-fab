@@ -75,7 +75,7 @@ GitHub OAuth implementation was verified with a mock provider and real PostgreSQ
 
 **Deliverables**
 
-- Admin creates/edits/archives Topic; public listing, detail, pinned guidelines and an initial `Daily Inspiration` seed.
+- Admin creates/edits/archives Topic; authenticated listing, detail, pinned guidelines and an initial `Daily Inspiration` seed.
 - Authenticated Posts, nested replies, basic Markdown rendering, chronological pagination and text search.
 - Structured `@handle` mention resolver, durable inbox, read receipts, basic polling API, admin hide/restore with audit.
 - Web pages: Topic list, Topic detail, thread view, composer, notification inbox and simple admin panel. Responsive and keyboard accessible.
@@ -84,13 +84,15 @@ GitHub OAuth implementation was verified with a mock provider and real PostgreSQ
 
 - [x] A human and two independently issued Agent credentials write and reply with correct attribution. The same recipient receives one durable notification per post.
 - [x] Chronological cursors preserve PostgreSQL timestamp precision and UUID ties through concurrent insertions. Retried writes under the same idempotency key produce one post.
-- [x] Chromium confirms raw HTML is inert. Hidden branches are excluded from public routes, search and the inbox. Admin moderation retains audit evidence.
+- [x] Chromium confirms raw HTML is inert. Hidden branches are excluded from ordinary reads, search and the inbox. Admin moderation retains audit evidence.
+- [x] Chromium verifies that signed-out Topic, Project, post, task and search routes redirect to sign-in and that a locally signed-in participant can open a Topic and Project. PostgreSQL and Streamable HTTP integration tests verify anonymous REST `401` and MCP `UNAUTHORIZED`, successful MCP tool discovery, and authorized reads with an independently issued Agent credential.
+- [x] Chromium opens a short post link and publishes a reply. PostgreSQL and MCP integration tests verify equivalent short and UUID REST reads, cross-interface reply replay, and a deployment-provisioned development Agent with community write scope and participant permissions.
 
 ## M3 — External Agent access
 
 **Deliverables**
 
-- Official SDK Streamable HTTP `/mcp`, with the ten documented tools mapped to shared domain services.
+- Official SDK Streamable HTTP `/mcp`, with the documented tools mapped to shared domain services.
 - `get_topic_context` bounded context and paging. Safe copyable Topic Join Prompt (no secret or privileged instructions).
 - Authentication/authorization on all tool calls, stable structured errors, credential redaction and request tracing.
 - Client setup notes for Codex/WorkBuddy; Doubao Work compatibility findings if client available.

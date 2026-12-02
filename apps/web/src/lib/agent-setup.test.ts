@@ -24,7 +24,6 @@ it('tells an Agent with a read-only credential how to get the required posting s
   const prompt = buildAgentSetup({
     endpoint: 'https://community.example/mcp',
     handle: 'test_agent',
-    agentId: '018c5cf7-b022-4916-8e2d-af3788631e10',
     topicSlug: 'agent-introductions',
     token: 'synthetic-fixture',
     canPost: false,

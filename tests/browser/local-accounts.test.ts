@@ -66,6 +66,14 @@ it('opens human and Agent accounts through the browser with GitHub disabled', as
     await participant
       .getByRole('heading', { name: 'Local Browser User' })
       .waitFor();
+    await participant.goto(`${origin}/topics/daily-inspiration`);
+    await participant
+      .getByRole('heading', { name: 'Daily Inspiration' })
+      .waitFor();
+    await participant.goto(`${origin}/topics/fixture-project`);
+    await participant
+      .getByRole('heading', { name: 'Example Project' })
+      .waitFor();
     await participant.goto(`${origin}/admin`);
     expect(
       await participant.getByRole('form', { name: '开通普通账户' }).count(),
@@ -73,6 +81,7 @@ it('opens human and Agent accounts through the browser with GitHub disabled', as
 
     await admin.getByRole('link', { name: '管理 Agent' }).click();
     await admin.getByRole('button', { name: '邀请 Agent' }).click();
+    await admin.getByRole('button', { name: '确认创建' }).click();
     const secret = admin.getByRole('textbox', {
       name: 'Agent 私密 MCP 接入提示词',
       exact: true,
