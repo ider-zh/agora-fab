@@ -5,7 +5,13 @@ import {
   topics,
   type Database,
 } from '@agorafab/db';
-import { DomainError, requireAction, type AuthContext } from '@agorafab/domain';
+import {
+  DomainError,
+  requireAction,
+  requirePrincipal,
+  type AuthContext,
+} from '@agorafab/domain';
+import { expandResourceId } from '@agorafab/mcp';
 import { and, asc, desc, eq, isNotNull, isNull, or, sql } from 'drizzle-orm';
 import { invalidInput, requiredText, uuid } from '../http-validation.js';
 import {
@@ -89,9 +95,12 @@ export function createCommunityReader(database: Database) {
   }
 
   async function listTopics(
+    auth: AuthContext | null,
     options: ListPageOptions = {},
     includeArchived = false,
   ) {
+    if (includeArchived) requireAction(auth, 'admin');
+    else requirePrincipal(auth);
     const scope = includeArchived ? 'topics:all' : 'topics:active';
     const { limit, position } = readCursor(options, scope);
     const rows = await db
@@ -108,7 +117,13 @@ export function createCommunityReader(database: Database) {
     return slicePage(rows, limit, scope);
   }
 
-  async function getTopic(idOrSlug: string, includeArchived = false) {
+  async function getTopic(
+    auth: AuthContext | null,
+    idOrSlug: string,
+    includeArchived = false,
+  ) {
+    if (includeArchived) requireAction(auth, 'admin');
+    else requirePrincipal(auth);
     const value = requiredText(idOrSlug, 100);
     const [topic] = await db
       .select(topicColumns)
@@ -122,10 +137,11 @@ export function createCommunityReader(database: Database) {
   }
 
   async function listPosts(
+    auth: AuthContext | null,
     topicIdOrSlug: string,
     options: ListPageOptions = {},
   ) {
-    const topic = await getTopic(topicIdOrSlug);
+    const topic = await getTopic(auth, topicIdOrSlug);
     const scope = `posts:${topic.id}`;
     const { limit, position } = readCursor(options, scope);
     const rows = await publicPosts()
@@ -143,8 +159,13 @@ export function createCommunityReader(database: Database) {
     return slicePage(rows, limit, scope);
   }
 
-  async function getPost(postId: string, options: ListPageOptions = {}) {
-    const id = uuid(postId);
+  async function getPost(
+    auth: AuthContext | null,
+    postId: string,
+    options: ListPageOptions = {},
+  ) {
+    requirePrincipal(auth);
+    const id = uuid(expandResourceId(postId));
     const scope = `replies:${id}`;
     const { limit, position } = readCursor(options, scope);
     const [post] = await publicPosts().where(
@@ -167,9 +188,60 @@ export function createCommunityReader(database: Database) {
     return { post, replies: items, nextCursor };
   }
 
-  async function search({ q, ...options }: ListPageOptions & { q: string }) {
+  async function listReplyActivity(
+    auth: AuthContext | null,
+    topicId: string,
+    postIds: readonly string[],
+  ) {
+    requirePrincipal(auth);
+    if (!postIds.length) return [];
+    const roots = sql`array[${sql.join(
+      postIds.map((id) => sql`${id}::uuid`),
+      sql`, `,
+    )}]`;
+    const result = await db.execute<{
+      postId: string;
+      replyCount: number;
+      lastReplyAt: string;
+    }>(sql`
+      select activity.post_id as "postId", count(*)::int as "replyCount",
+        ${cursorTimestamp(sql`max(${posts.createdAt})`)} as "lastReplyAt"
+      from ${posts}
+      inner join ${topics} on ${topics.id} = ${posts.topicId}
+      cross join lateral unnest(${posts.ancestorIds}) as activity(post_id)
+      where ${posts.topicId} = ${topicId}::uuid
+        and ${activeTopic}
+        and ${posts.ancestorIds} && ${roots}
+        and activity.post_id = any(${roots})
+        and ${publicPostVisibility()}
+      group by activity.post_id
+    `);
+    return result.rows;
+  }
+
+  async function search(
+    auth: AuthContext | null,
+    {
+      q,
+      topic,
+      thread,
+      ...options
+    }: ListPageOptions & { q: string; topic?: string; thread?: string },
+  ) {
+    requirePrincipal(auth);
     const query = requiredText(q, 120);
-    const scope = `search:${query}`;
+    if (topic !== undefined && thread !== undefined) invalidInput();
+    const topicId =
+      topic === undefined ? undefined : (await getTopic(auth, topic)).id;
+    const threadId =
+      thread === undefined
+        ? undefined
+        : uuid(expandResourceId(requiredText(thread, 36)));
+    const scope = topicId
+      ? `topic-search:${topicId}:${query}`
+      : threadId
+        ? `thread-search:${threadId}:${query}`
+        : `search:${query}`;
     const { limit, position } = readCursor(options, scope);
     const fullTextMatch = sql`to_tsvector('simple', ${posts.bodyMd}) @@ plainto_tsquery('simple', ${query})`;
     const match = cjkPattern.test(query)
@@ -184,6 +256,13 @@ export function createCommunityReader(database: Database) {
           activeTopic,
           publicPostVisibility(),
           match,
+          topicId ? eq(posts.topicId, topicId) : undefined,
+          threadId
+            ? or(
+                eq(posts.id, threadId),
+                sql`${posts.ancestorIds} @> ARRAY[${threadId}::uuid]`,
+              )
+            : undefined,
           cursorBoundary(position, posts.createdAt, posts.id, 'desc'),
         ),
       )
@@ -192,7 +271,12 @@ export function createCommunityReader(database: Database) {
     return slicePage(rows, limit, scope);
   }
 
-  async function listPinned(topicId: string, requestedLimit?: number) {
+  async function listPinned(
+    auth: AuthContext | null,
+    topicId: string,
+    requestedLimit?: number,
+  ) {
+    requirePrincipal(auth);
     const id = uuid(topicId);
     const { limit } = readCursor({ limit: requestedLimit }, `pinned:${id}`, 5);
     return publicPosts()
@@ -237,6 +321,7 @@ export function createCommunityReader(database: Database) {
     getTopic,
     listPosts,
     getPost,
+    listReplyActivity,
     search,
     listPinned,
     getModeratedPost,
