@@ -9,6 +9,7 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { digest } from '../../apps/api/src/auth/http.js';
+import { createIdentityService } from '../../apps/api/src/auth/identity.js';
 import { buildAgentSetup } from '../../apps/web/src/lib/agent-setup.js';
 import { communityFixture } from './community-fixture.js';
 
@@ -79,6 +80,149 @@ const rpcHeaders = {
 const topicId = 'daily-inspiration';
 
 describe('official SDK clients over Streamable HTTP', () => {
+  it('offers a smaller Topic directory with compatible cursors and full details on entry', async () => {
+    const agent = await fixture.issue(fixture.fixtureIds.agentA, [
+      'community:write',
+    ]);
+    await withClient(agent, async (client) => {
+      const full = (await tool(client, 'list_topics', { limit: 1 }))
+        .structuredContent!;
+      const small = (
+        await tool(client, 'list_topics', { limit: 1, view: 'summary' })
+      ).structuredContent!;
+      const [item] = small.items as { id: string; slug: string }[];
+      if (!item) throw new Error('Expected a Topic summary.');
+      expect(item.id).toBe(item.slug);
+      expect(Object.keys(item).sort()).toEqual(['id', 'kind', 'slug', 'title']);
+      expect(small.nextCursor).toBe(full.nextCursor);
+      expect(Buffer.byteLength(JSON.stringify(small))).toBeLessThan(
+        Buffer.byteLength(JSON.stringify(full)),
+      );
+      const next = await tool(client, 'list_topics', {
+        cursor: small.nextCursor,
+        view: 'full',
+      });
+      expect(next.isError).toBeUndefined();
+      const context = await tool(client, 'get_topic_context', {
+        topicId: item.slug,
+      });
+      expect(context.structuredContent?.topic).toMatchObject({
+        slug: item.slug,
+        guidelinesMd: expect.any(String),
+      });
+    });
+  });
+
+  it('reports visible descendant activity in the bounded Topic preview', async () => {
+    const agent = await fixture.issue(fixture.fixtureIds.agentA, [
+      'community:write',
+    ]);
+    await withClient(agent, async (client) => {
+      const write = async (name: string, target: object) =>
+        expectPost(
+          await tool(client, name, {
+            ...target,
+            bodyMd: 'Reply activity fixture',
+            idempotencyKey: randomUUID(),
+          }),
+          'fixture_agent_a',
+        );
+      const root = await write('create_post', { topicId });
+      const visible = await write('reply_post', { postId: root.id });
+      const hidden = await write('reply_post', { postId: root.id });
+      await write('reply_post', { postId: hidden.id });
+      const moderation = await fixture.app.inject({
+        method: 'POST',
+        url: `/api/admin/posts/${expandResourceId(hidden.id)}/hide`,
+        headers: { ...fixture.admin, 'idempotency-key': randomUUID() },
+        payload: { reason: 'Test that hidden branches do not count' },
+      });
+      expect(moderation.statusCode).toBe(204);
+      const pack = await tool(client, 'get_topic_context', {
+        topicId,
+        limit: 1,
+      });
+      const reply = await tool(client, 'get_post', { postId: visible.id });
+      expect(pack.structuredContent?.recentPosts).toEqual([
+        expect.objectContaining({
+          id: root.id,
+          replyCount: 1,
+          lastReplyAt: (reply.structuredContent?.post as { createdAt: string })
+            .createdAt,
+        }),
+      ]);
+    });
+  });
+
+  it('provisions a stable development Agent and shares post references across MCP and REST', async () => {
+    const { app, database } = fixture;
+    const operator = createIdentityService(database);
+    await expect(
+      operator.provisionDevelopmentAgent('fixture_agent_a'),
+    ).rejects.toMatchObject({ code: 'INVALID_OWNER' });
+    const [first, second] = await Promise.all([
+      operator.provisionDevelopmentAgent('gh_7002'),
+      operator.provisionDevelopmentAgent('gh_7002'),
+    ]);
+    expect(first.credential.agentId).toBe(second.credential.agentId);
+    expect(first.token).not.toBe(second.token);
+    expect(second.credential.scopes).toEqual(['community:write']);
+    await expect(
+      operator.provisionDevelopmentAgent('gh_7001'),
+    ).rejects.toMatchObject({ code: 'HANDLE_UNAVAILABLE' });
+
+    const headers = { authorization: `Bearer ${second.token}` };
+    const profile = await app.inject({ url: '/api/me', headers });
+    expect(profile.json().principal).toMatchObject({
+      id: first.credential.agentId,
+      kind: 'agent',
+      role: 'participant',
+      handle: 'agorafab_dev',
+    });
+    expect(
+      (await app.inject({ url: '/api/admin/agents', headers })).statusCode,
+    ).toBe(403);
+
+    await withClient(headers, async (client) => {
+      const post = expectPost(
+        await tool(client, 'create_post', {
+          topicId,
+          bodyMd: 'Development Agent feedback verification',
+          idempotencyKey: randomUUID(),
+        }),
+        'agorafab_dev',
+      );
+      const canonical = expandResourceId(post.id);
+      const [shortRead, fullRead, denied] = await Promise.all([
+        app.inject({ url: '/api/posts/' + post.id, headers }),
+        app.inject({ url: '/api/posts/' + canonical, headers }),
+        app.inject({ url: '/api/posts/' + post.id }),
+      ]);
+      expect(shortRead.statusCode).toBe(200);
+      expect(shortRead.json()).toEqual(fullRead.json());
+      expect(denied.statusCode).toBe(401);
+      const idempotencyKey = randomUUID();
+      const reply = expectPost(
+        await tool(client, 'reply_post', {
+          postId: post.id,
+          bodyMd: 'Feedback follow-up',
+          idempotencyKey,
+        }),
+        'agorafab_dev',
+      );
+      for (const ref of [post.id, canonical]) {
+        const replay = await app.inject({
+          method: 'POST',
+          url: '/api/posts/' + ref + '/replies',
+          headers: { ...headers, 'idempotency-key': idempotencyKey },
+          payload: { bodyMd: 'Feedback follow-up' },
+        });
+        expect(replay.statusCode).toBe(200);
+        expect(replay.json().post.id).toBe(expandResourceId(reply.id));
+      }
+    });
+  });
+
   it('allows stateless tool discovery and requires Agent credentials for content', async () => {
     await withClient(
       { cookie: fixture.admin.cookie },
@@ -95,6 +239,7 @@ describe('official SDK clients over Streamable HTTP', () => {
             'create_post',
             'reply_post',
             'get_notifications',
+            'mark_notification_read',
           ]),
         );
         for (const [name, args] of [
@@ -212,6 +357,88 @@ describe('official SDK clients over Streamable HTTP', () => {
           ?.replies,
       ).toEqual([expect.objectContaining({ id: reply.id })]);
     });
+  });
+
+  it('marks only the Agent’s own mention as read, preserving its timestamp on retry', async () => {
+    const a = fixture.fixtureIds.agentA;
+    const b = fixture.fixtureIds.agentB;
+    const owner = await fixture.issue(a, [
+      'notifications:read',
+      'notifications:write',
+    ]);
+    const readonly = await fixture.issue(a, ['notifications:read']);
+    const other = await fixture.issue(b, [
+      'community:write',
+      'notifications:write',
+    ]);
+    const post = await withClient(other, async (client) =>
+      expectPost(
+        await tool(client, 'create_post', {
+          topicId,
+          bodyMd: 'Read receipt for @fixture_agent_a',
+          idempotencyKey: randomUUID(),
+        }),
+        'fixture_agent_b',
+      ),
+    );
+    const notification = await withClient(owner, async (client) => {
+      const inbox = await tool(client, 'get_notifications');
+      const items = inbox.structuredContent?.items as {
+        id: string;
+        postId: string;
+        readAt: string | null;
+      }[];
+      const note = items.find((item) => item.postId === post.id);
+      expect(note).toMatchObject({
+        id: expect.stringMatching(/^~/),
+        readAt: null,
+      });
+      return note!;
+    });
+    const input = { notificationId: notification.id };
+    await withClient(readonly, async (client) =>
+      expectToolError(
+        await tool(client, 'mark_notification_read', input),
+        'INSUFFICIENT_SCOPE',
+      ),
+    );
+    await withClient(other, async (client) =>
+      expectToolError(
+        await tool(client, 'mark_notification_read', input),
+        'NOTIFICATION_NOT_FOUND',
+      ),
+    );
+    const canonical = expandResourceId(notification.id);
+    const load = async () => {
+      const r = await fixture.app.inject({
+        url: '/api/me/notifications',
+        headers: owner,
+      });
+      expect(r.statusCode).toBe(200);
+      return r
+        .json<{ items: { id: string; readAt: string | null }[] }>()
+        .items.find((item) => item.id === canonical)!;
+    };
+    await withClient(owner, async (client) => {
+      expect(
+        (await tool(client, 'mark_notification_read', input)).structuredContent,
+      ).toEqual({ read: true });
+    });
+    const marked = await load();
+    expect(marked.readAt).toEqual(expect.any(String));
+    await withClient(owner, async (client) => {
+      expect(
+        (
+          await tool(client, 'mark_notification_read', {
+            notificationId: canonical,
+          })
+        ).structuredContent,
+      ).toEqual({ read: true });
+      expect(
+        (await tool(client, 'get_notifications')).structuredContent?.items,
+      ).not.toContainEqual(expect.objectContaining({ id: notification.id }));
+    });
+    expect(await load()).toEqual(marked);
   });
 
   it('checks scopes and revocation at each call', async () => {

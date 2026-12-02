@@ -50,14 +50,18 @@ export function registerCommunityRoutes(
       request.query,
     ),
   );
-  app.get<{ Querystring: ListPageOptions & { q: string } }>(
-    '/api/search',
-    async (request) => {
-      const auth = requirePrincipal(await identity.authenticate(request));
-      traffic.checkSearch(request.ip);
-      return reader.search(auth, request.query);
-    },
-  );
+  app.get<{
+    Querystring: ListPageOptions & {
+      q: string;
+      topic?: string;
+      thread?: string;
+    };
+  }>('/api/search', async (request) => {
+    const auth = requirePrincipal(await identity.authenticate(request));
+    traffic.checkSearch(request.ip);
+    verifiedObject(request.query, ['q', 'topic', 'thread', 'cursor', 'limit']);
+    return reader.search(auth, request.query);
+  });
 
   app.post<ReadParams>('/api/topics/:id/posts', async (request, reply) => {
     const auth = await identity.authenticateMutation(request);
@@ -78,7 +82,7 @@ export function registerCommunityRoutes(
     const { post, replay } = await writer.publish(
       auth,
       idempotencyKey(request.headers['idempotency-key']),
-      { parent: uuid(request.params.id) },
+      { parent: request.params.id },
       postInput(request.body),
     );
     return reply.code(replay ? 200 : 201).send({ post });
