@@ -4,8 +4,10 @@ import {
   ReadProblem,
   TopicCard,
 } from '../../components/community/views';
+import { PostSearchForm } from '../../components/community/post-search';
 import { readCommunity } from '../../lib/community-read';
 import { queryPath, type Page, type Topic } from '../../lib/community-types';
+import { requireContentAccount } from '../../lib/content-account';
 
 export const dynamic = 'force-dynamic';
 
@@ -14,28 +16,20 @@ export default async function Topics({
 }: {
   searchParams: Promise<{ cursor?: string | string[] }>;
 }) {
-  const { cursor } = await searchParams;
+  const [{ cursor }, { cookies }] = await Promise.all([
+    searchParams,
+    requireContentAccount(),
+  ]);
   const result =
     typeof cursor === 'object'
       ? { status: 'invalid' as const }
-      : await readCommunity<Page<Topic>>(queryPath('/api/topics', { cursor }));
+      : await readCommunity<Page<Topic>>(
+          queryPath('/api/topics', { cursor }),
+          cookies,
+        );
   return (
-    <CommunityPage page="topics" title="Topic">
-      <form className="community-search" action="/search">
-        <label htmlFor="topic-search">搜索帖子</label>
-        <div className="community-actions">
-          <input
-            id="topic-search"
-            name="q"
-            required
-            maxLength={120}
-            type="search"
-          />
-          <button className="community-button" type="submit">
-            搜索
-          </button>
-        </div>
-      </form>
+    <CommunityPage page="topics" title="Topic" signedIn>
+      <PostSearchForm id="topic-search" />
       {result.status === 'ok' ? (
         <>
           {result.data.items.length ? (
@@ -45,7 +39,7 @@ export default async function Topics({
               ))}
             </div>
           ) : (
-            <p className="community-message">暂无公开 Topic。</p>
+            <p className="community-message">暂无 Topic。</p>
           )}
           <Pager
             first={cursor ? '/topics' : undefined}

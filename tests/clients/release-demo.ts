@@ -1,3 +1,4 @@
+import { expandResourceId } from '../../packages/mcp/src/references.js';
 import assert from 'node:assert/strict';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { digest } from '../../apps/api/src/auth/http.js';
@@ -147,7 +148,11 @@ export async function completeReleaseDemo({
   );
 
   const ideaPath = '/api/posts/' + ideaId;
-  const { post: original } = await request<{ post: Post }>(ideaPath, 200);
+  const { post: original } = await request<{ post: Post }>(
+    ideaPath,
+    200,
+    human,
+  );
   assert.equal(original.kind, 'idea');
   assert.equal(original.topicId, fixtureIds.community);
   assert.equal(original.bodyMd, releaseIdea);
@@ -213,14 +218,14 @@ export async function completeReleaseDemo({
   const listings = toolData<{ items: Task[] }>(results[0], 'Codex list_tasks');
   assert.ok(
     listings.items.some(
-      (item) => item.id === task.id && item.status === 'open',
+      (item) => expandResourceId(item.id) === task.id && item.status === 'open',
     ),
   );
   const { task: claimed } = toolData<{ task: Task }>(
     results[1],
     'Codex claim_task',
   );
-  assert.equal(claimed.assigneeId, fixtureIds.agentA);
+  assert.equal(expandResourceId(claimed.assigneeId ?? ''), fixtureIds.agentA);
   assert.equal(claimed.status, 'claimed');
   const { task: submitted, artifact } = toolData<{
     task: Task;
@@ -228,7 +233,7 @@ export async function completeReleaseDemo({
   }>(results[2], 'Codex submit_artifact');
   assert.equal(submitted.status, 'submitted');
   assert.equal(artifact.url, pullRequest.url);
-  assert.equal(artifact.submittedBy, fixtureIds.agentA);
+  assert.equal(expandResourceId(artifact.submittedBy), fixtureIds.agentA);
 
   const taskPath = '/api/tasks/' + task.id;
   const reviewNote =
@@ -255,7 +260,7 @@ export async function completeReleaseDemo({
   const { task: saved, artifacts } = await request<{
     task: Task;
     artifacts: Artifact[];
-  }>(taskPath, 200);
+  }>(taskPath, 200, human);
   assert.equal(saved.status, 'done');
   assert.equal(saved.topicId, project.id);
   assert.equal(saved.reviewerId, reviewerId);
@@ -264,12 +269,18 @@ export async function completeReleaseDemo({
   assert.equal(saved.assigneeId, fixtureIds.agentA);
   assert.deepEqual(
     artifacts.map(({ id, url, submittedBy }) => ({ id, url, submittedBy })),
-    [{ id: artifact.id, url: pullRequest.url, submittedBy: fixtureIds.agentA }],
+    [
+      {
+        id: expandResourceId(artifact.id),
+        url: pullRequest.url,
+        submittedBy: fixtureIds.agentA,
+      },
+    ],
   );
   const { post: preserved, replies } = await request<{
     post: Post;
     replies: Post[];
-  }>(ideaPath, 200);
+  }>(ideaPath, 200, human);
   assert.deepEqual(preserved, original);
   assert.ok(
     replies.some(
@@ -317,6 +328,6 @@ export async function completeReleaseDemo({
       assigneeId: saved.assigneeId,
       reviewerId: saved.reviewerId,
     },
-    artifact: { id: artifact.id, url: pullRequest.url },
+    artifact: { id: expandResourceId(artifact.id), url: pullRequest.url },
   };
 }
