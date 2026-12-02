@@ -31,8 +31,11 @@ function excerpt(value: string, maxBytes: number) {
 
 type CommunityReader = ReturnType<typeof createCommunityReader>;
 type Post = Awaited<ReturnType<CommunityReader['getPost']>>['post'];
+type ReplyActivity = Awaited<
+  ReturnType<CommunityReader['listReplyActivity']>
+>[number];
 
-function previewPost(post: Post) {
+function previewPost(post: Post, activity?: ReplyActivity) {
   const bodyMd = excerpt(post.bodyMd, 1152);
   return {
     id: post.id,
@@ -46,6 +49,8 @@ function previewPost(post: Post) {
     },
     bodyMd,
     bodyTruncated: bodyMd !== post.bodyMd,
+    replyCount: activity?.replyCount ?? 0,
+    lastReplyAt: activity?.lastReplyAt ?? null,
   };
 }
 
@@ -59,18 +64,32 @@ export function createMcpActions(
   const writer = createCommunityWriter(database, reader, authorize);
   const inbox = createInbox(database, authorize);
   return {
-    list_topics: (page) =>
-      reader.listTopics({ ...page, limit: Math.min(page.limit ?? 10, 20) }),
+    async list_topics({ view, ...page }) {
+      const topics = await reader.listTopics(identity, {
+        ...page,
+        limit: Math.min(page.limit ?? 10, 20),
+      });
+      if (view !== 'summary') return topics;
+      return {
+        ...topics,
+        items: topics.items.map(({ slug, kind, title }) => ({
+          id: slug,
+          slug,
+          kind,
+          title,
+        })),
+      };
+    },
     async get_topic_context({ topicId, cursor, limit }) {
-      const topic = await reader.getTopic(expandResourceId(topicId));
+      const topic = await reader.getTopic(identity, expandResourceId(topicId));
       const [pinned, recent, projectTasks] = await Promise.all([
-        reader.listPinned(topic.id, 3),
-        reader.listPosts(topic.id, {
+        reader.listPinned(identity, topic.id, 3),
+        reader.listPosts(identity, topic.id, {
           cursor,
           limit: Math.min(limit ?? maxContextPage, maxContextPage),
         }),
         topic.kind === 'project' && tasks
-          ? tasks.listTasks(topic.id, { limit: 6, status: 'open' })
+          ? tasks.listTasks(identity, topic.id, { limit: 6, status: 'open' })
           : undefined,
       ]);
       const { descriptionMd, guidelinesMd, goalMd, ...metadata } = topic;
@@ -99,6 +118,15 @@ export function createMcpActions(
             ];
           })
         : [];
+      const postIds = [
+        ...new Set([...pinned, ...recent.items].map(({ id }) => id)),
+      ];
+      const activity = new Map(
+        (await reader.listReplyActivity(identity, topic.id, postIds)).map(
+          (entry) => [entry.postId, entry],
+        ),
+      );
+      const preview = (post: Post) => previewPost(post, activity.get(post.id));
       const context = {
         topic: {
           ...metadata,
@@ -110,8 +138,8 @@ export function createMcpActions(
             guidelines !== guidelinesMd ||
             goal !== goalMd,
         },
-        pinnedPosts: pinned.map(previewPost),
-        recentPosts: recent.items.map(previewPost),
+        pinnedPosts: pinned.map(preview),
+        recentPosts: recent.items.map(preview),
         openTasks,
         nextCursor: recent.nextCursor,
         hasMore: recent.nextCursor !== null,
@@ -127,12 +155,12 @@ export function createMcpActions(
       return context;
     },
     list_posts: ({ topicId, ...page }) =>
-      reader.listPosts(expandResourceId(topicId), {
+      reader.listPosts(identity, expandResourceId(topicId), {
         ...page,
         limit: Math.min(page.limit ?? 10, 20),
       }),
     get_post: ({ postId, ...page }) =>
-      reader.getPost(uuid(expandResourceId(postId)), {
+      reader.getPost(identity, postId, {
         ...page,
         limit: Math.min(page.limit ?? 10, 20),
       }),
@@ -149,17 +177,21 @@ export function createMcpActions(
       const { post } = await writer.publish(
         identity,
         idempotencyKey,
-        { parent: uuid(expandResourceId(postId)) },
+        { parent: postId },
         postInput(body),
       );
       return { post };
     },
     get_notifications: (options) =>
       inbox.list(identity, { ...options, unread: options.unread ?? true }),
+    async mark_notification_read({ notificationId }) {
+      await inbox.acknowledge(identity, uuid(expandResourceId(notificationId)));
+      return { read: true };
+    },
     projects: tasks
       ? {
           list_tasks: ({ topicId, ...page }) =>
-            tasks.listTasks(expandResourceId(topicId), {
+            tasks.listTasks(identity, expandResourceId(topicId), {
               ...page,
               limit: Math.min(page.limit ?? 10, 20),
             }),

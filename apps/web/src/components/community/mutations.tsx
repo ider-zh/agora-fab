@@ -23,6 +23,7 @@ const errors: Record<string, string> = {
   INVALID_OWNER: '所有者必须是有效的人类参与者。',
   AGENT_NOT_FOUND: '此 Agent 不存在或已撤销。',
   CREDENTIAL_NOT_FOUND: '此凭证已无法访问。',
+  CREDENTIAL_ALREADY_REVOKED: '此凭证已撤销或更换，请刷新后重试。',
   IDEMPOTENCY_CONFLICT: '请求与先前提交冲突，请刷新页面后确认结果。',
   RATE_LIMITED: '操作过于频繁，请稍后重试。',
 };
@@ -105,15 +106,14 @@ export function PostComposer({
   path,
   reply = false,
   signedIn,
-  returnTo,
 }: {
   path: string;
   reply?: boolean;
   signedIn: boolean;
-  returnTo?: string;
 }) {
   const router = useRouter();
   const mutation = useCommunityMutation();
+  const [publishedReply, setPublishedReply] = useState<string>();
   const noun = reply ? '回复' : '帖子';
   if (!signedIn)
     return (
@@ -129,16 +129,16 @@ export function PostComposer({
         event.preventDefault();
         const form = event.currentTarget;
         const fields = new FormData(form);
+        setPublishedReply(undefined);
         const result = await mutation.submit<{ post: Post }>(path, {
           bodyMd: String(fields.get('body') ?? ''),
           kind: fields.get('kind') ?? 'discussion',
         });
         if (result.ok && result.data?.post) {
           form.reset();
-          if (returnTo) {
+          if (reply) {
+            setPublishedReply(result.data.post.id);
             router.refresh();
-            if (location.pathname !== returnTo || location.search)
-              router.push(returnTo);
           } else {
             router.push(`/posts/${encodeURIComponent(result.data.post.id)}`);
           }
@@ -174,6 +174,17 @@ export function PostComposer({
         </button>
         <MutationMessage error={mutation.error} />
       </div>
+      {publishedReply && (
+        <p className="mutation-success" role="status">
+          回复已发布。{' '}
+          <Link
+            className="community-link"
+            href={`/posts/${encodeURIComponent(publishedReply)}`}
+          >
+            查看刚发布的回复
+          </Link>
+        </p>
+      )}
     </form>
   );
 }

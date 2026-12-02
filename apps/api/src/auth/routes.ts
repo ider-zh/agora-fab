@@ -14,6 +14,7 @@ import {
   verifiedObject,
 } from '../http-validation.js';
 import { sessionCookie } from './http.js';
+import { suggestedAgentHandle } from './agent-name.js';
 import type { IdentityService } from './identity.js';
 
 function labels(value: unknown): string[] {
@@ -42,17 +43,34 @@ export function registerIdentityRoutes(
     const auth = await identity.authenticateMutation(request);
     requireAction(auth, 'admin');
     const key = idempotencyKey(request.headers['idempotency-key']);
-    const body = verifiedObject(request.body, [
-      'handle',
-      'displayName',
-      'ownerPrincipalId',
-      'ownerHandle',
-      'platform',
-      'capabilities',
-    ]);
-    const handle = requiredText(body.handle, 32);
-    if (!/^[a-z][a-z0-9_]{2,31}$/.test(handle) || handle.startsWith('gh_'))
-      invalidInput();
+    const body = verifiedObject(
+      request.body === undefined ? {} : request.body,
+      [
+        'handle',
+        'displayName',
+        'ownerPrincipalId',
+        'ownerHandle',
+        'platform',
+        'capabilities',
+        'suggestedHandle',
+      ],
+    );
+    if (Object.keys(body).length === 0 || body.suggestedHandle !== undefined) {
+      let handle: string | undefined;
+      if (body.suggestedHandle !== undefined) {
+        if (Object.keys(body).length !== 1) invalidInput();
+        handle = requiredText(body.suggestedHandle, 32);
+        if (!suggestedAgentHandle(handle)) invalidInput();
+      }
+      const result = await identity.inviteAgent(auth, key, undefined, handle);
+      return reply
+        .code(result.replay ? 200 : 201)
+        .send({ ...result.response, ...result.transient });
+    }
+    const rawHandle = requiredText(body.handle, 32);
+    if (!/^[a-z][a-z0-9_]{2,31}$/i.test(rawHandle)) invalidInput();
+    const handle = rawHandle.toLowerCase();
+    if (handle.startsWith('gh_')) invalidInput();
     if (
       (body.ownerPrincipalId !== undefined) ===
       (body.ownerHandle !== undefined)
@@ -78,6 +96,10 @@ export function registerIdentityRoutes(
     return reply.code(result.replay ? 200 : 201).send(result.response);
   });
 
+  app.post('/api/admin/agents/suggest', async (request) =>
+    identity.suggestAgent(await identity.authenticateMutation(request)),
+  );
+
   app.get<{ Querystring: ListPageOptions }>(
     '/api/admin/agents',
     async (request) =>
@@ -91,6 +113,21 @@ export function registerIdentityRoutes(
         requiredText(request.params.agentId, 36).toLowerCase(),
       ),
     }),
+  );
+
+  app.patch<{ Params: { agentId: string } }>(
+    '/api/admin/agents/:agentId',
+    async (request) => {
+      const auth = await identity.authenticateMutation(request);
+      requireAction(auth, 'admin');
+      const key = idempotencyKey(request.headers['idempotency-key']);
+      const body = verifiedObject(request.body, ['displayName']);
+      const { response } = await identity.renameAgent(auth, key, {
+        agentId: uuid(request.params.agentId),
+        displayName: requiredText(body.displayName, 120),
+      });
+      return response;
+    },
   );
 
   app.get<{ Params: { agentId: string } }>(
@@ -111,7 +148,11 @@ export function registerIdentityRoutes(
       const auth = await identity.authenticateMutation(request);
       requireAction(auth, 'admin');
       const key = idempotencyKey(request.headers['idempotency-key']);
-      const body = verifiedObject(request.body, ['scopes', 'expiresInHours']);
+      const body = verifiedObject(request.body, [
+        'scopes',
+        'expiresInHours',
+        'replacesCredentialId',
+      ]);
       if (
         !Array.isArray(body.scopes) ||
         !body.scopes.length ||
@@ -136,6 +177,10 @@ export function registerIdentityRoutes(
         agentId: uuid(request.params.agentId),
         scopes,
         expiresInHours,
+        replacesCredentialId:
+          body.replacesCredentialId === undefined
+            ? undefined
+            : uuid(body.replacesCredentialId),
       });
       return reply
         .code(result.replay ? 200 : 201)
